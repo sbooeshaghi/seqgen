@@ -1,0 +1,5 @@
+/target/
+/runs/
+/preservation.sha256
+.DS_Store
+.env

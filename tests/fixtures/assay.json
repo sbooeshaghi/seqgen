@@ -1,0 +1,189 @@
+{
+  "seqspec_version": "0.3.0",
+  "assay_id": "seqgen-test",
+  "name": "Synthetic two-read assay",
+  "doi": "",
+  "date": "",
+  "description": "Synthetic fixture; no biological samples",
+  "modalities": [
+    "dna"
+  ],
+  "lib_struct": "",
+  "sequence_protocol": null,
+  "sequence_kit": null,
+  "library_protocol": null,
+  "library_kit": null,
+  "sequence_spec": [
+    {
+      "read_id": "R1",
+      "name": "R1",
+      "modality": "dna",
+      "primer_id": "P1",
+      "min_len": 24,
+      "max_len": 24,
+      "strand": "pos",
+      "files": []
+    },
+    {
+      "read_id": "R2",
+      "name": "R2",
+      "modality": "dna",
+      "primer_id": "Palt",
+      "min_len": 24,
+      "max_len": 24,
+      "strand": "neg",
+      "files": []
+    }
+  ],
+  "library_spec": [
+    {
+      "region_id": "dna",
+      "region_type": "dna",
+      "name": "dna",
+      "sequence_type": "joined",
+      "sequence": "XXXXXXXXXXXXACGTXXXXGATTACNNNNTGCATGNNNNCGTAXXXXXXXXXXXXXXXXXXXXTTGCXXXXXXXXXXXX",
+      "min_len": 80,
+      "max_len": 80,
+      "onlist": null,
+      "regions": [
+        {
+          "region_id": "left-context",
+          "region_type": "random",
+          "name": "left-context",
+          "sequence_type": "random",
+          "sequence": "XXXXXXXXXXXX",
+          "min_len": 12,
+          "max_len": 12,
+          "onlist": null,
+          "regions": []
+        },
+        {
+          "region_id": "P1",
+          "region_type": "primer",
+          "name": "P1",
+          "sequence_type": "fixed",
+          "sequence": "ACGT",
+          "min_len": 4,
+          "max_len": 4,
+          "onlist": null,
+          "regions": []
+        },
+        {
+          "region_id": "umi",
+          "region_type": "umi",
+          "name": "umi",
+          "sequence_type": "random",
+          "sequence": "XXXX",
+          "min_len": 4,
+          "max_len": 4,
+          "onlist": null,
+          "regions": []
+        },
+        {
+          "region_id": "L1",
+          "region_type": "linker",
+          "name": "L1",
+          "sequence_type": "fixed",
+          "sequence": "GATTAC",
+          "min_len": 6,
+          "max_len": 6,
+          "onlist": null,
+          "regions": []
+        },
+        {
+          "region_id": "BC1",
+          "region_type": "barcode",
+          "name": "BC1",
+          "sequence_type": "onlist",
+          "sequence": "NNNN",
+          "min_len": 4,
+          "max_len": 4,
+          "onlist": {
+            "file_id": "list",
+            "filename": "barcodes.txt",
+            "filetype": "txt",
+            "filesize": 0,
+            "url": "barcodes.txt",
+            "urltype": "local",
+            "md5": ""
+          },
+          "regions": []
+        },
+        {
+          "region_id": "L2",
+          "region_type": "linker",
+          "name": "L2",
+          "sequence_type": "fixed",
+          "sequence": "TGCATG",
+          "min_len": 6,
+          "max_len": 6,
+          "onlist": null,
+          "regions": []
+        },
+        {
+          "region_id": "BC2",
+          "region_type": "barcode",
+          "name": "BC2",
+          "sequence_type": "onlist",
+          "sequence": "NNNN",
+          "min_len": 4,
+          "max_len": 4,
+          "onlist": {
+            "file_id": "list",
+            "filename": "barcodes.txt",
+            "filetype": "txt",
+            "filesize": 0,
+            "url": "barcodes.txt",
+            "urltype": "local",
+            "md5": ""
+          },
+          "regions": []
+        },
+        {
+          "region_id": "Palt",
+          "region_type": "primer",
+          "name": "Palt",
+          "sequence_type": "fixed",
+          "sequence": "CGTA",
+          "min_len": 4,
+          "max_len": 4,
+          "onlist": null,
+          "regions": []
+        },
+        {
+          "region_id": "tail",
+          "region_type": "random",
+          "name": "tail",
+          "sequence_type": "random",
+          "sequence": "XXXXXXXXXXXXXXXXXXXX",
+          "min_len": 20,
+          "max_len": 20,
+          "onlist": null,
+          "regions": []
+        },
+        {
+          "region_id": "P2",
+          "region_type": "primer",
+          "name": "P2",
+          "sequence_type": "fixed",
+          "sequence": "TTGC",
+          "min_len": 4,
+          "max_len": 4,
+          "onlist": null,
+          "regions": []
+        },
+        {
+          "region_id": "right-context",
+          "region_type": "random",
+          "name": "right-context",
+          "sequence_type": "random",
+          "sequence": "XXXXXXXXXXXX",
+          "min_len": 12,
+          "max_len": 12,
+          "onlist": null,
+          "regions": []
+        }
+      ]
+    }
+  ]
+}

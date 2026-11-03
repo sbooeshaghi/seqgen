@@ -1,0 +1,18 @@
+errors:
+  - read: R1
+    fraction: 0.1
+    error:
+      type: insertion
+      region: L1
+      offset: 2
+      base: A
+  - read: R1
+    fraction: 0.1
+    error:
+      type: multi-base-deletion
+      region: BC1
+  - read: R1
+    fraction: 1.0
+    error:
+      type: alternate-primer
+      primer: Palt
