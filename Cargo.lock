@@ -1692,7 +1692,7 @@ dependencies = [
 [[package]]
 name = "seqspec"
 version = "0.4.0"
-source = "git+https://github.com/pachterlab/seqspec?rev=e04dd1b1a129235864d806b04b7f9e3bb395ab56#e04dd1b1a129235864d806b04b7f9e3bb395ab56"
+source = "git+https://github.com/pachterlab/seqspec?rev=1d7b6f37fd5bde3c1bbbbdfde5227ceefff2431b#1d7b6f37fd5bde3c1bbbbdfde5227ceefff2431b"
 dependencies = [
  "anyhow",
  "clap",

@@ -16,7 +16,7 @@ rand_chacha = "=0.9.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
-seqspec = { git = "https://github.com/pachterlab/seqspec", rev = "e04dd1b1a129235864d806b04b7f9e3bb395ab56" }
+seqspec = { git = "https://github.com/pachterlab/seqspec", rev = "1d7b6f37fd5bde3c1bbbbdfde5227ceefff2431b" }
 sha2 = "0.10"
 
 [dev-dependencies]
