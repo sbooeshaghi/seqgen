@@ -214,7 +214,7 @@ pub fn known_errors(layout: &Layout, fraction: f64) -> (Vec<Case>, Vec<Skipped>)
             });
         }
         for primer in &layout.segments[&read.modality] {
-            if primer.primer || layout.reads.iter().any(|r| r.primer == primer.id) {
+            if primer.id != read.primer && layout.is_read_primer(&read.modality, &primer.id) {
                 candidates.push(Error::AlternatePrimer {
                     primer: primer.id.clone(),
                 });

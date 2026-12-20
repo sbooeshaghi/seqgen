@@ -1,11 +1,13 @@
+mod design;
 pub mod model;
+mod onlist;
 pub mod profile;
 pub mod simulate;
 
 use anyhow::{ensure, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use flate2::{write::GzEncoder, Compression};
-use model::Layout;
+use model::{Layout, LayoutOptions};
 use profile::{Case, Profile, Skipped};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -16,6 +18,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -30,7 +33,7 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Commands {
     /// Generate a perfect baseline and independent error scenarios.
-    Generate(GenerateArgs),
+    Generate(Box<GenerateArgs>),
     /// List supported error types and stable operator IDs as JSON.
     Errors,
 }
@@ -60,6 +63,15 @@ pub struct GenerateArgs {
     /// Explicitly synthesize this many uniform A/C/G/T bases at BOTH molecule ends.
     #[arg(long, default_value_t = 0)]
     pub flank_length: usize,
+    /// Set a leaf region length for this run (repeatable; default: longest supported).
+    #[arg(long, value_name = "REGION=N")]
+    pub region_length: Vec<String>,
+    /// Set a read length for this run (repeatable; default: longest that fits).
+    #[arg(long, value_name = "READ=N")]
+    pub read_length: Vec<String>,
+    /// Look for missing onlists by their declared filename in this directory.
+    #[arg(long, value_name = "DIR")]
+    pub onlist_dir: Option<PathBuf>,
     /// Use a local barcode list for a region (repeatable); declared MD5 is still checked.
     #[arg(long, value_name = "REGION=PATH")]
     pub onlist: Vec<String>,
@@ -200,6 +212,24 @@ fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
+fn assignments<T: FromStr>(values: &[String], option: &str) -> Result<BTreeMap<String, T>> {
+    let mut result = BTreeMap::new();
+    for item in values {
+        let (id, value) = item
+            .split_once('=')
+            .filter(|(id, value)| !id.is_empty() && !value.is_empty())
+            .with_context(|| format!("--{option} expects ID=VALUE"))?;
+        let parsed = value
+            .parse()
+            .map_err(|_| anyhow::anyhow!("invalid --{option} value for {id}: {value}"))?;
+        ensure!(
+            result.insert(id.to_owned(), parsed).is_none(),
+            "duplicate --{option} for {id}"
+        );
+    }
+    Ok(result)
+}
+
 pub fn generate(args: &GenerateArgs) -> Result<()> {
     ensure!(
         fs::symlink_metadata(&args.out).is_err(),
@@ -216,24 +246,14 @@ pub fn generate(args: &GenerateArgs) -> Result<()> {
         args.profile == "known-errors" || args.fraction == 0.1,
         "--fraction is only used by known-errors; set fraction in each custom case"
     );
-    let mut overrides = BTreeMap::new();
-    for value in &args.onlist {
-        let (id, path) = value
-            .split_once('=')
-            .context("--onlist expects REGION=PATH")?;
-        ensure!(
-            !id.is_empty() && !path.is_empty(),
-            "empty onlist region or path"
-        );
-        ensure!(
-            overrides
-                .insert(id.to_owned(), PathBuf::from(path))
-                .is_none(),
-            "duplicate onlist override {id}"
-        );
-    }
     let source = fs::read(&args.spec)?;
-    let layout = Layout::load(&args.spec, args.flank_length, &overrides)?;
+    let options = LayoutOptions {
+        onlists: assignments(&args.onlist, "onlist")?,
+        onlist_dir: args.onlist_dir.clone(),
+        region_lengths: assignments(&args.region_length, "region-length")?,
+        read_lengths: assignments(&args.read_length, "read-length")?,
+    };
+    let layout = Layout::load_with_options(&args.spec, args.flank_length, options)?;
     let mut profile_source = None;
     let (cases, skipped): (Vec<Case>, Vec<Skipped>) = match args.profile.as_str() {
         "perfect" => (vec![], vec![]),
@@ -255,6 +275,12 @@ pub fn generate(args: &GenerateArgs) -> Result<()> {
             (profile.errors, vec![])
         }
     };
+    let region_lengths: BTreeMap<_, _> = layout
+        .segments
+        .values()
+        .flatten()
+        .map(|s| (&s.id, s.stop - s.start))
+        .collect();
     let inputs = json!({
         "schema_version": 1, "seqgen_version": env!("CARGO_PKG_VERSION"),
         "spec": {"path": args.spec.canonicalize()?, "sha256": digest(&source)},
@@ -264,7 +290,13 @@ pub fn generate(args: &GenerateArgs) -> Result<()> {
         "quality_phred": args.quality, "flank_length_each_end": args.flank_length,
         "gzip": args.gzip,
         "sampling": "Independent Bernoulli selection per tuple and scenario; actual selected and changed counts are reported.",
-        "sequence_model": "Fixed concrete DNA; uniform independent random bases; uniform sampling over unique onlist entries.",
+        "sequence_model": "Fixed concrete DNA; uniform independent random bases; uniform sampling over unique onlist entries of the selected length.",
+        "lengths": {
+            "policy": "One layout per run. Longest supported leaf length and longest fitting read unless overridden.",
+            "regions": region_lengths,
+            "region_overrides": args.region_length,
+            "read_overrides": args.read_length,
+        },
         "coordinates": "0-based half-open molecule coordinates, including explicit synthetic flanks; offsets are molecule-oriented. Start shifts are read-oriented.",
         "reads": layout.reads,
         "scope": "Independent scenarios, one error per selected tuple. A known edit need not produce a detectable discrepancy. No biological cause is inferred."
@@ -276,14 +308,23 @@ pub fn generate(args: &GenerateArgs) -> Result<()> {
         fs::write(args.out.join("input.profile.yaml"), bytes)?;
     }
     write_json(&args.out.join("inputs.json"), &inputs)?;
+    let mut artifacts = vec![
+        artifact(&args.out, &args.out.join("inputs.json"))?,
+        artifact(&args.out, &args.out.join("input.seqspec.yaml"))?,
+    ];
+    if profile_source.is_some() {
+        artifacts.push(artifact(&args.out, &args.out.join("input.profile.yaml"))?);
+    }
+    let designs = design::prepare(&layout, &args.out, &mut artifacts)?;
     let mut scenarios = Vec::new();
-    scenarios.push(write_scenario(args, &layout, "perfect", None, 0)?);
+    scenarios.push(write_scenario(args, &layout, &designs, "perfect", None, 0)?);
     for (i, case) in cases.iter().enumerate() {
         let name = format!("{:02}-{}", i + 1, case.error.kind());
         eprintln!("generating {name}");
         scenarios.push(write_scenario(
             args,
             &layout,
+            &designs,
             &name,
             Some(case),
             i as u64 + 1,
@@ -305,13 +346,6 @@ pub fn generate(args: &GenerateArgs) -> Result<()> {
             "profile changed during generation"
         );
     }
-    let mut artifacts = vec![
-        artifact(&args.out, &args.out.join("inputs.json"))?,
-        artifact(&args.out, &args.out.join("input.seqspec.yaml"))?,
-    ];
-    if profile_source.is_some() {
-        artifacts.push(artifact(&args.out, &args.out.join("input.profile.yaml"))?);
-    }
     write_json(
         &args.out.join("manifest.json"),
         &json!({
@@ -331,6 +365,7 @@ pub fn generate(args: &GenerateArgs) -> Result<()> {
 fn write_scenario(
     args: &GenerateArgs,
     layout: &Layout,
+    designs: &[(&str, seqspec::assay::Assay)],
     name: &str,
     case: Option<&Case>,
     index: u64,
@@ -395,43 +430,35 @@ fn write_scenario(
     for writer in writers.into_values() {
         writer.finish()?;
     }
-    let mut generated = layout.assay.clone();
-    for read in &mut generated.sequence_spec {
-        let filename = &files[&read.read_id];
-        read.files = vec![seqspec::file::File::new(
-            filename.clone(),
-            filename.clone(),
-            "fastq".into(),
-            fs::metadata(dir.join(filename))?.len().try_into()?,
-            filename.clone(),
-            "local".into(),
-            file_md5(&dir.join(filename))?,
-        )];
+    let mut bindings = BTreeMap::new();
+    for (id, filename) in &files {
+        let path = dir.join(filename);
+        bindings.insert(
+            id,
+            seqspec::file::File::new(
+                filename.clone(),
+                filename.clone(),
+                "fastq".into(),
+                path.metadata()?.len().try_into()?,
+                filename.clone(),
+                "local".into(),
+                file_md5(&path)?,
+            ),
+        );
     }
-    fn resolve_onlists(region: &mut seqspec::region::Region, layout: &Layout) {
-        if let Some(onlist) = &mut region.onlist {
-            if let Some(resource) = layout
-                .resources
-                .iter()
-                .find(|r| r.region == region.region_id)
-            {
-                onlist.url = resource.path.to_string_lossy().into();
-                onlist.urltype = "local".into();
-            }
+    for (name, design) in designs {
+        let mut generated = design.clone();
+        for read in &mut generated.sequence_spec {
+            read.files = vec![bindings[&read.read_id].clone()];
         }
-        for child in &mut region.regions {
-            resolve_onlists(child, layout);
-        }
+        fs::write(dir.join(name), generated.to_bytes()?)?;
     }
-    for root in &mut generated.library_spec {
-        resolve_onlists(root, layout);
-    }
-    fs::write(dir.join("seqspec.yaml"), generated.to_bytes()?)?;
     let mut artifacts = Vec::new();
     for filename in files
         .values()
         .map(String::as_str)
-        .chain([truth_name.as_str(), "seqspec.yaml"])
+        .chain([truth_name.as_str()])
+        .chain(designs.iter().map(|(name, _)| *name))
     {
         artifacts.push(artifact(&args.out, &dir.join(filename))?);
     }

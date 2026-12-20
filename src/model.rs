@@ -1,11 +1,9 @@
 use anyhow::{bail, ensure, Context, Result};
-use flate2::read::MultiGzDecoder;
 use rand::Rng;
 use rand_chacha::ChaCha8Rng;
 use seqspec::{assay::Assay, region::Region};
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
@@ -33,7 +31,13 @@ pub struct ReadPlan {
     pub primer_stop: usize,
     pub negative: bool,
     pub length: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub offset: usize,
     pub start_shift: i64,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -41,6 +45,15 @@ pub struct Resource {
     pub region: String,
     pub path: PathBuf,
     pub sha256: String,
+}
+
+/// Optional choices shared by every tuple and error scenario in a run.
+#[derive(Clone, Debug, Default)]
+pub struct LayoutOptions {
+    pub region_lengths: BTreeMap<String, usize>,
+    pub read_lengths: BTreeMap<String, usize>,
+    pub onlists: BTreeMap<String, PathBuf>,
+    pub onlist_dir: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -84,9 +97,12 @@ pub fn random_sequence(length: usize, rng: &mut ChaCha8Rng) -> Vec<u8> {
 impl ReadPlan {
     pub fn window(&self) -> Result<(usize, usize)> {
         let start = if self.negative {
-            self.primer_start as i128 - self.length as i128 - self.start_shift as i128
+            self.primer_start as i128
+                - self.length as i128
+                - self.offset as i128
+                - self.start_shift as i128
         } else {
-            self.primer_stop as i128 + self.start_shift as i128
+            self.primer_stop as i128 + self.offset as i128 + self.start_shift as i128
         };
         ensure!(
             start >= 0 && start + self.length as i128 <= usize::MAX as i128,
@@ -114,11 +130,26 @@ impl Layout {
         flank_length: usize,
         overrides: &BTreeMap<String, PathBuf>,
     ) -> Result<Self> {
+        Self::load_with_options(
+            path,
+            flank_length,
+            LayoutOptions {
+                onlists: overrides.clone(),
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn load_with_options(
+        path: &Path,
+        flank_length: usize,
+        mut options: LayoutOptions,
+    ) -> Result<Self> {
         ensure!(
             flank_length <= 1_000_000,
             "flank length exceeds 1,000,000 bases"
         );
-        let assay = Assay::from_bytes(&std::fs::read(path)?).context("cannot parse seqspec")?;
+        let assay = seqspec::utils::load_spec_path(path).context("cannot parse seqspec")?;
         let errors: Vec<_> = seqspec::seqspec_check::seqspec_check_structural(&assay)
             .into_iter()
             .filter(|e| e.severity == "error")
@@ -126,6 +157,13 @@ impl Layout {
             .collect();
         ensure!(errors.is_empty(), "invalid seqspec:\n{}", errors.join("\n"));
         ensure!(!assay.sequence_spec.is_empty(), "seqspec has no reads");
+        if let Some(dir) = &options.onlist_dir {
+            ensure!(
+                dir.is_dir(),
+                "--onlist-dir is not a directory: {}",
+                dir.display()
+            );
+        }
         let mut layout = Self {
             assay,
             segments: BTreeMap::new(),
@@ -134,15 +172,13 @@ impl Layout {
             flank_length,
         };
         let base = path.parent().unwrap_or(Path::new("."));
-        let mut used = BTreeSet::new();
         for root in &layout.assay.library_spec {
             let mut cursor = flank_length;
             let mut segments = Vec::new();
             flatten(
                 root,
                 base,
-                overrides,
-                &mut used,
+                &mut options,
                 &mut cursor,
                 &mut segments,
                 &mut layout.resources,
@@ -156,51 +192,68 @@ impl Layout {
                 "duplicate modality"
             );
         }
-        for key in overrides.keys() {
-            ensure!(used.contains(key), "unused onlist override: {key}");
+        if let Some(id) = options.onlists.keys().next() {
+            bail!("unused onlist override: {id}");
+        }
+        if let Some(id) = options.region_lengths.keys().next() {
+            bail!("--region-length requires a leaf region: {id}");
         }
         for read in &layout.assay.sequence_spec {
-            ensure!(
-                read.min_len > 0 && read.min_len == read.max_len,
-                "read {}: v0.1 requires a positive fixed length",
-                read.read_id
-            );
-            ensure!(read.min_len <= 1_000_000, "read too long: {}", read.read_id);
             let segments = layout
                 .segments
                 .get(&read.modality)
                 .context("missing modality")?;
-            let primer = segments
-                .iter()
-                .find(|s| s.id == read.primer_id)
-                .context("read primer must be a leaf region")?;
-            ensure!(
-                matches!(primer.sequence, Sequence::Fixed(_)),
-                "read primer must have a concrete fixed sequence"
-            );
+            let (primer_start, primer_stop) = primer_span(&layout.assay, read, segments)?;
             ensure!(
                 matches!(read.strand.as_str(), "pos" | "neg"),
                 "invalid read strand"
+            );
+            // Synthetic flanks are available to edits, not part of the nominal design.
+            let end = segments.last().context("empty modality")?.stop;
+            let negative = read.strand == "neg";
+            let available = if negative {
+                primer_start - flank_length
+            } else {
+                end - primer_stop
+            };
+            let offset = usize::try_from(read.offset).context("invalid read offset")?;
+            let available = available.checked_sub(offset).with_context(|| {
+                format!(
+                    "read {}: offset {offset} exceeds available sequence ({available})",
+                    read.read_id
+                )
+            })?;
+            let range = length_range(&read.read_id, read.min_len, read.max_len)?;
+            let length = options
+                .read_lengths
+                .remove(&read.read_id)
+                .unwrap_or_else(|| available.min(*range.end()));
+            ensure!(
+                range.contains(&length),
+                "read {}: length {length} is outside {range:?} ({available} bases available)",
+                read.read_id
+            );
+            ensure!(length <= 1_000_000, "read too long: {}", read.read_id);
+            ensure!(
+                length <= available,
+                "read {} extends beyond the molecule: {length} requested, {available} available",
+                read.read_id
             );
             let plan = ReadPlan {
                 id: read.read_id.clone(),
                 modality: read.modality.clone(),
                 primer: read.primer_id.clone(),
-                primer_start: primer.start,
-                primer_stop: primer.stop,
-                negative: read.strand == "neg",
-                length: read.min_len as usize,
+                primer_start,
+                primer_stop,
+                negative,
+                length,
+                offset,
                 start_shift: 0,
             };
-            let (_, stop) = plan
-                .window()
-                .with_context(|| format!("read {}", read.read_id))?;
-            ensure!(
-                stop <= segments.last().context("empty modality")?.stop + flank_length,
-                "read {} extends beyond the molecule",
-                read.read_id
-            );
             layout.reads.push(plan);
+        }
+        if let Some(id) = options.read_lengths.keys().next() {
+            bail!("unknown --read-length ID: {id}");
         }
         Ok(layout)
     }
@@ -232,6 +285,12 @@ impl Layout {
             .with_context(|| format!("unknown read: {id}"))
     }
 
+    pub(crate) fn is_read_primer(&self, modality: &str, id: &str) -> bool {
+        self.reads
+            .iter()
+            .any(|read| read.modality == modality && read.primer == id)
+    }
+
     pub fn segment(&self, read: &ReadPlan, id: &str) -> Result<&Segment> {
         self.segments[&read.modality]
             .iter()
@@ -251,120 +310,119 @@ impl Layout {
     }
 }
 
+// Segments have resolved lengths and include the synthetic left flank. A
+// joined primer occupies the entire contiguous run of its fixed leaves.
+fn primer_span(
+    assay: &Assay,
+    read: &seqspec::read::Read,
+    segments: &[Segment],
+) -> Result<(usize, usize)> {
+    let library = assay
+        .library_spec
+        .iter()
+        .find(|r| r.region_id == read.modality)
+        .context("missing modality")?;
+    let primer = library
+        .get_region_by_id(&read.primer_id)
+        .pop()
+        .context("missing read primer")?;
+    let leaves = primer.get_leaves();
+    let first = leaves.first().context("empty primer")?;
+    let start = segments
+        .iter()
+        .position(|s| s.id == first.region_id)
+        .context("missing primer segment")?;
+    let span = segments
+        .get(start..start + leaves.len())
+        .context("incomplete primer")?;
+    ensure!(
+        span.iter()
+            .zip(&leaves)
+            .all(|(segment, leaf)| segment.id == leaf.region_id
+                && matches!(segment.sequence, Sequence::Fixed(_))),
+        "read primer must have a concrete fixed sequence"
+    );
+    Ok((span[0].start, span[span.len() - 1].stop))
+}
+
+fn length_range(id: &str, min: i64, max: i64) -> Result<std::ops::RangeInclusive<usize>> {
+    ensure!(
+        min >= 0 && max >= min && max > 0,
+        "{id}: invalid length range {min}..={max}; a positive length is required"
+    );
+    Ok(usize::try_from(min.max(1))?..=usize::try_from(max)?)
+}
+
 fn flatten(
     region: &Region,
     base: &Path,
-    overrides: &BTreeMap<String, PathBuf>,
-    used: &mut BTreeSet<String>,
+    options: &mut LayoutOptions,
     cursor: &mut usize,
     segments: &mut Vec<Segment>,
     resources: &mut Vec<Resource>,
 ) -> Result<()> {
-    ensure!(
-        region.min_len > 0 && region.min_len == region.max_len,
-        "region {}: v0.1 requires positive fixed lengths",
-        region.region_id
-    );
-    ensure!(
-        region.max_len <= 10_000_000,
-        "region too long: {}",
-        region.region_id
-    );
+    let id = &region.region_id;
+    let range = length_range(id, region.min_len, region.max_len)?;
     if !region.regions.is_empty() {
+        let start = *cursor;
         for child in &region.regions {
-            flatten(child, base, overrides, used, cursor, segments, resources)?;
+            flatten(child, base, options, cursor, segments, resources)?;
         }
+        ensure!(
+            range.contains(&(*cursor - start)),
+            "joined region {id} is outside {range:?}"
+        );
         return Ok(());
     }
-    let length = region.min_len as usize;
+
+    let requested = options.region_lengths.remove(id);
+    if let Some(n) = requested {
+        ensure!(
+            range.contains(&n),
+            "region {id}: length {n} is outside {range:?}"
+        );
+    }
     let sequence = match region.sequence_type.as_str() {
-        "fixed" => Sequence::Fixed(
-            dna(&region.sequence).with_context(|| format!("fixed region {}", region.region_id))?,
-        ),
-        "random" => Sequence::Random(length),
-        "onlist" => {
-            let list = region
-                .onlist
-                .as_ref()
-                .context("onlist region has no resource")?;
-            let path = if let Some(path) = overrides.get(&region.region_id) {
-                used.insert(region.region_id.clone());
-                path.clone()
-            } else {
-                ensure!(
-                    list.urltype == "local",
-                    "onlist {} is not local; supply --onlist {}=PATH",
-                    region.region_id,
-                    region.region_id
-                );
-                base.join(if list.url.is_empty() {
-                    &list.filename
-                } else {
-                    &list.url
-                })
-            };
+        "fixed" => {
+            let bases = dna(&region.sequence).with_context(|| format!("fixed region {id}"))?;
             ensure!(
-                std::fs::metadata(&path)?.len() <= 256 * 1024 * 1024,
-                "onlist file exceeds 256 MiB"
+                requested.is_none_or(|n| n == bases.len()),
+                "fixed region {id} has length {}",
+                bases.len()
             );
-            let bytes =
-                std::fs::read(&path).with_context(|| format!("onlist {}", path.display()))?;
-            if !list.md5.is_empty() {
-                ensure!(
-                    format!("{:x}", md5::compute(&bytes)).eq_ignore_ascii_case(&list.md5),
-                    "onlist MD5 mismatch: {}",
-                    path.display()
-                );
-            }
-            resources.push(Resource {
-                region: region.region_id.clone(),
-                path: path.canonicalize()?,
-                sha256: crate::digest(&bytes),
-            });
-            let mut decoded = Vec::new();
-            if bytes.starts_with(&[0x1f, 0x8b]) {
-                MultiGzDecoder::new(bytes.as_slice())
-                    .take(256 * 1024 * 1024 + 1)
-                    .read_to_end(&mut decoded)?;
-                ensure!(
-                    decoded.len() <= 256 * 1024 * 1024,
-                    "decompressed onlist exceeds 256 MiB"
-                );
-            } else {
-                decoded = bytes;
-            }
-            let mut entries = BTreeSet::new();
-            for line in std::str::from_utf8(&decoded)?
-                .lines()
-                .filter(|s| !s.trim().is_empty())
-            {
-                let entry = dna(line.trim()).context(
-                    "onlist must contain one A/C/G/T sequence per line, without a header",
-                )?;
-                ensure!(
-                    entry.len() == length,
-                    "onlist entry length disagrees with region {}",
-                    region.region_id
-                );
-                entries.insert(entry);
-            }
-            ensure!(!entries.is_empty(), "empty onlist");
-            Sequence::Onlist(entries.into_iter().collect())
+            Sequence::Fixed(bases)
         }
-        kind => bail!(
-            "unsupported leaf sequence type {kind} in {}",
-            region.region_id
-        ),
+        "random" => Sequence::Random(requested.unwrap_or(*range.end())),
+        "onlist" => {
+            let (resource, entries) = crate::onlist::load(
+                region,
+                base,
+                options.onlists.remove(id),
+                options.onlist_dir.as_deref(),
+                requested,
+            )
+            .with_context(|| format!("onlist region {id}"))?;
+            resources.push(resource);
+            Sequence::Onlist(entries)
+        }
+        kind => bail!("unsupported leaf sequence type {kind} in {id}"),
     };
+    let length = match &sequence {
+        Sequence::Fixed(bases) => bases.len(),
+        Sequence::Random(n) => *n,
+        Sequence::Onlist(entries) => entries[0].len(),
+    };
+    ensure!(
+        range.contains(&length),
+        "region {id}: length {length} is outside {range:?}"
+    );
+    ensure!(length <= 10_000_000, "region too long: {id}");
     let start = *cursor;
     *cursor = cursor
         .checked_add(length)
         .context("molecule length overflow")?;
-    let primer = region
-        .region_type
-        .values()
-        .iter()
-        .any(|s| s.contains("primer"));
+    let terms = region.region_type.terms();
+    let primer = terms.contains("RGN:technical:primer") || terms.contains("primer");
     segments.push(Segment {
         id: region.region_id.clone(),
         start,

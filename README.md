@@ -118,8 +118,11 @@ read are rejected. These are not insertions/deletions into an already called FAS
 
 Alternate-primer selection uses the other primer's actual interval, retaining the
 read length and sequencing strand. It is not a same-window reverse complement.
-The alternate target must be a concrete fixed leaf identified as a primer by its
-region type or used as a primer by a declared read.
+The built-in `known-errors` profile considers only primers used by another
+declared read in the same modality. A primer sequence retained in a read is
+not necessarily a sequencing start. A custom profile can also name a fixed
+primer region explicitly. Alternate targets must be concrete fixed leaves.
+The nominal primer can also be a joined region made of fixed leaves.
 
 The built-in profile uses one-base edits, an eight-base `ACGTACGT` insertion,
 whole-region deletion, a one-base start advance, one-base truncation, and a
@@ -128,22 +131,67 @@ scenarios, not byte-for-byte replays of the manuscript experiments.
 
 ## Generation Assumptions
 
-v0.1 supports positive fixed-length regions and reads, concrete uppercase A/C/G/T
-fixed sequences, random regions, and local onlists. Nested regions are flattened
-in molecule order. seqspec's structural validator runs before compilation; there
-is no annotation repair or automatic update of the input specification.
+seqgen loads local specs with the same seqspec compatibility reader as seqcheck.
+For example, it accepts legacy YAML tags and a string such as
+`sequence_protocol: Illumina`. It keeps the original input unchanged.
+
+seqgen checks the structure of the input with seqspec before generating reads.
+It does not repair annotations. Fixed sequences must be concrete uppercase
+A/C/G/T. Regions and reads must have a positive length for simulation.
+
+### Lengths
+
+When a spec gives a range, seqgen chooses one length per region and read for the
+whole run. By default it uses the maximum length for a random region, the length
+of the literal sequence for a fixed region, and the longest entry for an onlist.
+Joined regions take the sum of their children. Each read uses the longest
+declared length that fits after its primer and any skipped bases on its strand.
+
+For a nonzero `offset`, use file version `0.6.0`. SeqGen skips that many bases
+past the primer in sequencing order before taking the retained read. For
+example, `offset: 2` on a negative read skips the two bases immediately to
+the left of the primer. A missing offset means zero. Synthetic flanks cannot
+make a nominal read fit. The truth record stores the declared offset separately
+from a simulated `start_shift`, which moves the retained window.
+
+Use `--region-length REGION=N` for a leaf region and `--read-length READ=N` for a
+read. Both flags are repeatable. Setting an insert length does not set a read
+length. For example, the seqspec documentation example for 10x RNA v3 allows
+1 to 50 bases for both cDNA and R2. To simulate 32 bases of each:
+
+```sh
+seqgen generate ../seqspec/docs/examples/assays/10x_rna_v3.spec.yaml \
+  --onlist-dir /data/lists \
+  --region-length rna-cDNA=32 --read-length rna-R2.fastq.gz=32 \
+  --records 128 --seed 503 --out runs/10x-v3
+```
+
+This example specifically declares `737K-august-2016.txt` and
+`index7_onlist_RNA-ATAC.txt`. The matching files are in the
+[IGVF example resources](https://github.com/IGVF/seqspec/tree/7f7c7d6264a39910c69902e056621b1d22895636/specs/10x_rna_atac_multi).
+Omit both length flags to use 50 bases for each. An explicit length outside the
+declared range, absent from a list, or beyond the molecule is an error.
+
+### Onlists
 
 Random bases are independent and uniform over A/C/G/T. Onlist sampling is uniform
-over unique entries, not inferred barcode frequencies. Lists must contain one
-sequence per line without a header; plain text and gzip are supported. Resource
-paths resolve relative to the seqspec. Remote lists must be supplied locally:
+over unique entries of the selected length. All entries must be within the
+declared range. Lists must contain one sequence per line without a header;
+plain text and gzip are supported.
+
+An explicit `--onlist REGION=PATH` takes precedence. Otherwise seqgen uses the
+local path relative to the spec. For a missing or remote resource, it looks
+for the declared filename directly in `--onlist-dir`, if provided. It does not
+search other directories, download files, or replace a file that failed a
+checksum. For a differently named list, supply the path explicitly:
 
 ```sh
 seqgen generate assay.yaml --profile perfect \
   --onlist BC1=/data/barcodes.txt.gz --out run01
 ```
 
-Declared nonempty MD5 checksums are enforced, including for local overrides.
+Declared nonempty MD5 checksums are enforced on the file bytes before
+decompression, including for local overrides.
 Each used resource is also recorded with SHA256. Lists are limited to 256 MiB
 compressed and decompressed; read lengths to 1 million bases; constructed
 molecule cores to 10 million bases.
@@ -162,7 +210,7 @@ which interprets them as Phred+64. For comparisons with unmodified FastQC, use
 `--quality 30`: its Phred+33 character is unambiguous and retains high-quality
 calls. Always check the encoding reported by the downstream tool.
 
-Variable lengths, IUPAC fixed sequences, zero-length primer anchors, remote
+Per-tuple length distributions, IUPAC fixed sequences, zero-length primer anchors, remote
 resource downloads, error mixtures, empirical quality models, and declaration
 errors are not implemented in this first version. Unsupported inputs fail
 explicitly. No plugins, rule engine, or separate planning command are required.
@@ -176,6 +224,7 @@ run01/
   inputs.json                # settings, resolved cases, skipped families, input hashes
   perfect/
     seqspec.yaml             # original design with generated FASTQ paths
+    resolved.seqspec.yaml    # only for ranges: design with the chosen lengths
     read-001.fastq
     read-002.fastq
     truth.jsonl
@@ -187,6 +236,12 @@ run01/
 Per-scenario seqspecs preserve the original design, even when the reads violate it.
 Only file bindings and local onlist URLs change. The original input is never edited.
 Numeric FASTQ filenames avoid treating region/read IDs as filesystem paths.
+
+For ranged inputs, use `resolved.seqspec.yaml` to check the simulated reads
+against the chosen lengths. It points to the same FASTQs as `seqspec.yaml`.
+For a variable-length onlist, the resolved spec uses a new checksummed list of
+the eligible entries, shared across scenarios. `inputs.json` records the source
+lists, selected region lengths, read geometry, and explicit length choices.
 
 Each truth line records the source tuple, realized baseline molecules, selection,
 operator ID, molecule splice (if any), baseline and emitted sequences, read

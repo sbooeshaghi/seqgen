@@ -300,7 +300,7 @@ pub fn apply(
             );
             let segment = layout.segment(read, primer)?;
             ensure!(
-                segment.primer || layout.reads.iter().any(|r| r.primer == *primer),
+                segment.primer || layout.is_read_primer(&read.modality, primer),
                 "alternate target is not a declared primer"
             );
             ensure!(

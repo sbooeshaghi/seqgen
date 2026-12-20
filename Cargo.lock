@@ -863,6 +863,8 @@ checksum = "d466e9454f08e4a911e14806c24e16fba1b4c121d1ea474396f396069cf949d9"
 dependencies = [
  "equivalent",
  "hashbrown",
+ "serde",
+ "serde_core",
 ]
 
 [[package]]
@@ -1690,11 +1692,12 @@ dependencies = [
 [[package]]
 name = "seqspec"
 version = "0.4.0"
-source = "git+https://github.com/pachterlab/seqspec?rev=f4e19a9fcbe8654b7f2289eaff5f7e963ace4acd#f4e19a9fcbe8654b7f2289eaff5f7e963ace4acd"
+source = "git+https://github.com/pachterlab/seqspec?rev=e04dd1b1a129235864d806b04b7f9e3bb395ab56#e04dd1b1a129235864d806b04b7f9e3bb395ab56"
 dependencies = [
  "anyhow",
  "clap",
  "flate2",
+ "indexmap",
  "jsonschema",
  "reqwest",
  "resvg 0.47.0",
@@ -1704,6 +1707,7 @@ dependencies = [
  "svg2pdf",
  "thiserror 1.0.69",
  "toml",
+ "unicode-properties",
 ]
 
 [[package]]

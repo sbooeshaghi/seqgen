@@ -13,10 +13,13 @@ fn cli(args: &[&str]) -> Output {
         .unwrap()
 }
 fn generate(out: &Path, profile: &str, extra: &[&str]) -> Output {
+    generate_from(&fixture(), out, profile, extra)
+}
+fn generate_from(spec: &Path, out: &Path, profile: &str, extra: &[&str]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_seqgen"));
     command.args([
         "generate",
-        fixture().to_str().unwrap(),
+        spec.to_str().unwrap(),
         "--profile",
         profile,
         "--records",
@@ -219,6 +222,66 @@ fn custom_profile_and_output_protection() {
 }
 
 #[test]
+fn legacy_metadata_preserves_the_input_and_seeded_reads() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("legacy.yaml");
+    let mut spec = read_json(&fixture());
+    spec["sequence_protocol"] = "Illumina".into();
+    spec["library_kit"] = "Example kit".into();
+    for read in spec["sequence_spec"].as_array_mut().unwrap() {
+        read.as_object_mut().unwrap().remove("files");
+    }
+    let source = format!("!Assay\n{}", serde_yaml::to_string(&spec).unwrap());
+    fs::write(&path, &source).unwrap();
+    fs::copy(
+        fixture().with_file_name("barcodes.txt"),
+        temp.path().join("barcodes.txt"),
+    )
+    .unwrap();
+
+    let legacy = temp.path().join("legacy");
+    let reference = temp.path().join("reference");
+    success(generate_from(&path, &legacy, "perfect", &[]));
+    success(generate(&reference, "perfect", &[]));
+    assert_eq!(fs::read_to_string(&path).unwrap(), source);
+    assert_eq!(
+        fs::read_to_string(legacy.join("input.seqspec.yaml")).unwrap(),
+        source
+    );
+    for file in ["read-001.fastq", "read-002.fastq", "truth.jsonl"] {
+        let file = Path::new("perfect").join(file);
+        assert_eq!(
+            fs::read(legacy.join(&file)).unwrap(),
+            fs::read(reference.join(&file)).unwrap()
+        );
+    }
+    let emitted =
+        seqspec::assay::Assay::from_bytes(&fs::read(legacy.join("perfect/seqspec.yaml")).unwrap())
+            .unwrap();
+    assert_eq!(emitted.sequence_protocol.unwrap()[0].name, "Illumina");
+    assert_eq!(emitted.library_kit.unwrap()[0].kit_id, "Example kit");
+}
+
+#[test]
+fn compatibility_loading_does_not_bypass_structural_checks() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("invalid.json");
+    let mut spec = read_json(&fixture());
+    spec["sequence_protocol"] = "Illumina".into();
+    spec["sequence_spec"][0]["primer_id"] = "missing_primer".into();
+    fs::write(&path, spec.to_string()).unwrap();
+    let out = temp.path().join("out");
+    let result = generate_from(&path, &out, "perfect", &[]);
+    assert!(!result.status.success());
+    let message = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        message.contains("invalid seqspec") && message.contains("missing_primer"),
+        "{message}"
+    );
+    assert!(!out.exists());
+}
+
+#[test]
 fn gzip_onlists_and_declared_checksums_are_checked() {
     use std::io::Write;
     let temp = tempfile::tempdir().unwrap();
@@ -238,4 +301,269 @@ fn gzip_onlists_and_declared_checksums_are_checked() {
     assert!(seqgen::model::Layout::load(&path, 0, &Default::default()).is_ok());
     fs::write(temp.path().join("barcodes.txt.gz"), b"AAAA\n").unwrap();
     assert!(seqgen::model::Layout::load(&path, 0, &Default::default()).is_err());
+}
+
+fn variable_fixture(dir: &Path) -> PathBuf {
+    let mut spec = read_json(&fixture());
+    let root = &mut spec["library_spec"][0];
+    root["regions"][2]["min_len"] = 2.into();
+    root["regions"][2]["max_len"] = 6.into();
+    root["min_len"] = 78.into();
+    root["max_len"] = 82.into();
+    for read in spec["sequence_spec"].as_array_mut().unwrap() {
+        read["min_len"] = 22.into();
+        read["max_len"] = 26.into();
+    }
+    let path = dir.join("ranged.json");
+    fs::write(&path, spec.to_string()).unwrap();
+    fs::copy(
+        fixture().with_file_name("barcodes.txt"),
+        dir.join("barcodes.txt"),
+    )
+    .unwrap();
+    path
+}
+
+#[test]
+fn variable_lengths_project_the_same_molecule_on_both_strands() {
+    let temp = tempfile::tempdir().unwrap();
+    let spec = variable_fixture(temp.path());
+    let before = fs::read(&spec).unwrap();
+    for (n, options) in [
+        (6, vec![]),
+        (
+            2,
+            vec![
+                "--region-length",
+                "umi=2",
+                "--read-length",
+                "R1=22",
+                "--read-length",
+                "R2=22",
+            ],
+        ),
+    ] {
+        let out = temp.path().join(format!("len{n}"));
+        success(generate_from(&spec, &out, "known-errors", &options));
+        let inputs = read_json(&out.join("inputs.json"));
+        assert_eq!(inputs["lengths"]["regions"]["umi"], n);
+        let dir = out.join("perfect");
+        let nominal = seqspec::utils::load_spec_path(&dir.join("seqspec.yaml")).unwrap();
+        assert_eq!(nominal.sequence_spec[0].min_len, 22);
+        assert_eq!(nominal.sequence_spec[0].max_len, 26);
+        let resolved = seqspec::utils::load_spec_path(&dir.join("resolved.seqspec.yaml")).unwrap();
+        assert!(resolved
+            .sequence_spec
+            .iter()
+            .all(|r| r.min_len == (20 + n) as i64 && r.max_len == r.min_len));
+        let root = &resolved.library_spec[0];
+        assert_eq!(root.min_len, (76 + n) as i64);
+        assert_eq!(root.max_len, root.min_len);
+        assert_eq!(root.regions[2].sequence, "X".repeat(n));
+        assert_eq!(root.sequence.len(), 76 + n);
+        let forward = fastq(&dir.join("read-001.fastq"));
+        let reverse = fastq(&dir.join("read-002.fastq"));
+        for ((id, r1, _), (mate_id, r2, _)) in forward.iter().zip(&reverse) {
+            assert_eq!(id, mate_id);
+            assert_eq!(r1.len(), 20 + n);
+            assert_eq!(&r1[n..n + 6], "GATTAC");
+            assert_eq!(
+                seqgen::model::reverse_complement(r1.as_bytes()),
+                r2.as_bytes()
+            );
+        }
+        let manifest = read_json(&out.join("manifest.json"));
+        for scenario in manifest["scenarios"].as_array().unwrap() {
+            let file = scenario["artifacts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|f| {
+                    f["path"]
+                        .as_str()
+                        .unwrap()
+                        .ends_with("/resolved.seqspec.yaml")
+                })
+                .unwrap();
+            let bytes = fs::read(out.join(file["path"].as_str().unwrap())).unwrap();
+            assert_eq!(seqgen::digest(&bytes), file["sha256"]);
+        }
+        assert_eq!(before, fs::read(out.join("input.seqspec.yaml")).unwrap());
+    }
+    assert_eq!(before, fs::read(spec).unwrap());
+}
+
+#[test]
+fn default_reads_fit_the_chosen_molecule_and_explicit_overruns_fail() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = variable_fixture(temp.path());
+    let mut spec = read_json(&path);
+    spec["sequence_spec"][0]["max_len"] = 66.into();
+    spec["sequence_spec"][1]["max_len"] = 42.into();
+    fs::write(&path, spec.to_string()).unwrap();
+
+    let out = temp.path().join("short");
+    let mut args = vec!["--region-length", "umi=2", "--flank-length", "8"];
+    success(generate_from(&path, &out, "perfect", &args));
+    let inputs = read_json(&out.join("inputs.json"));
+    assert_eq!(inputs["reads"][0]["length"], 62);
+    assert_eq!(inputs["reads"][1]["length"], 38);
+
+    args.extend(["--read-length", "R2=39"]);
+    let invalid = temp.path().join("invalid");
+    let result = generate_from(&path, &invalid, "perfect", &args);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("38 available"));
+    assert!(!invalid.exists());
+}
+
+#[test]
+fn invalid_length_choices_fail_before_writing() {
+    let temp = tempfile::tempdir().unwrap();
+    let spec = variable_fixture(temp.path());
+    let out = temp.path().join("invalid");
+    for args in [
+        vec!["--read-length", "R1=0"],
+        vec!["--read-length", "R2=27"],
+        vec!["--region-length", "umi=1"],
+        vec!["--region-length", "dna=80"],
+        vec!["--region-length", "umi=3", "--region-length", "umi=4"],
+        vec!["--read-length", "missing=23"],
+        vec!["--region-length", "umi=not_a_length"],
+        vec!["--region-length", "P1=3"],
+    ] {
+        let result = generate_from(&spec, &out, "perfect", &args);
+        assert!(!result.status.success(), "{args:?}");
+        assert!(!out.exists());
+    }
+}
+
+#[test]
+fn mixed_onlist_uses_only_the_selected_width_and_keeps_the_original_list() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path();
+    let lists = path.join("lists");
+    fs::create_dir(&lists).unwrap();
+    let mixed = b"AC\nTTTT\nAG\nAC\n";
+    fs::write(lists.join("mixed.txt"), mixed).unwrap();
+    fs::copy(
+        fixture().with_file_name("barcodes.txt"),
+        lists.join("barcodes.txt"),
+    )
+    .unwrap();
+    let mut spec = read_json(&fixture());
+    let root = &mut spec["library_spec"][0];
+    root["min_len"] = 78.into();
+    let bc = &mut root["regions"][4];
+    bc["min_len"] = 2.into();
+    bc["onlist"]["filename"] = "mixed.txt".into();
+    bc["onlist"]["url"] = "https://example.invalid/mixed.txt".into();
+    bc["onlist"]["urltype"] = "https".into();
+    bc["onlist"]["md5"] = format!("{:x}", md5::compute(mixed)).into();
+    let input = path.join("assay.json");
+    fs::write(&input, spec.to_string()).unwrap();
+    for (length, expected) in [(4, "TTTT\n"), (2, "AC\nAG\n")] {
+        let mut opts = vec!["--onlist-dir", lists.to_str().unwrap()];
+        if length == 2 {
+            opts.extend(["--region-length", "BC1=2"]);
+        }
+        let out = path.join(format!("width{length}"));
+        success(generate_from(&input, &out, "perfect", &opts));
+        let resolved = out.join("perfect/resolved.seqspec.yaml");
+        let layout = seqgen::model::Layout::load(&resolved, 0, &Default::default()).unwrap();
+        let list = &layout.resources[0];
+        assert_eq!(fs::read_to_string(&list.path).unwrap(), expected);
+        assert_eq!(
+            read_json(&out.join("inputs.json"))["onlists"][0]["sha256"],
+            seqgen::digest(mixed)
+        );
+        for (_, seq, _) in fastq(&out.join("perfect/read-001.fastq")) {
+            assert!(expected.lines().any(|entry| entry == &seq[10..10 + length]));
+        }
+    }
+    let out = path.join("bad");
+    let missing = generate_from(
+        &input,
+        &out,
+        "perfect",
+        &[
+            "--onlist-dir",
+            lists.to_str().unwrap(),
+            "--region-length",
+            "BC1=3",
+        ],
+    );
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("no onlist entries of length 3"));
+    assert_eq!(mixed, fs::read(lists.join("mixed.txt")).unwrap().as_slice());
+    assert!(!out.exists());
+
+    // An invalid row must not disappear when another width is requested.
+    let invalid = b"AC\nTTTTT\n";
+    fs::write(lists.join("mixed.txt"), invalid).unwrap();
+    spec["library_spec"][0]["regions"][4]["onlist"]["md5"] =
+        format!("{:x}", md5::compute(invalid)).into();
+    fs::write(&input, spec.to_string()).unwrap();
+    let result = generate_from(
+        &input,
+        &out,
+        "perfect",
+        &[
+            "--onlist-dir",
+            lists.to_str().unwrap(),
+            "--region-length",
+            "BC1=2",
+        ],
+    );
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("entry length 5"));
+    assert!(!out.exists());
+}
+
+#[test]
+fn missing_local_lists_use_the_directory_but_bad_checksums_never_fall_back() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let path = dir.join("assay.json");
+    let mut spec = read_json(&fixture());
+    let list = fixture().with_file_name("barcodes.txt");
+    let digest = format!("{:x}", md5::compute(fs::read(&list).unwrap()));
+    for i in [4, 6] {
+        spec["library_spec"][0]["regions"][i]["onlist"]["md5"] = digest.clone().into();
+    }
+    fs::write(&path, spec.to_string()).unwrap();
+    let opts = ["--onlist-dir", list.parent().unwrap().to_str().unwrap()];
+    success(generate_from(
+        &path,
+        &dir.join("fallback"),
+        "perfect",
+        &opts,
+    ));
+    let bad = dir.join("barcodes.txt");
+    fs::write(&bad, "AAAA\n").unwrap();
+    let out = dir.join("invalid");
+    let rejected = generate_from(&path, &out, "perfect", &opts);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("MD5 mismatch"));
+    assert!(!out.exists());
+    let first = format!("BC1={}", list.display());
+    let second = format!("BC2={}", list.display());
+    success(generate_from(
+        &path,
+        &dir.join("explicit"),
+        "perfect",
+        &["--onlist", &first, "--onlist", &second],
+    ));
+    let wrong = format!("BC1={}", bad.display());
+    let rejected = generate_from(
+        &path,
+        &out,
+        "perfect",
+        &["--onlist", &wrong, "--onlist", &second],
+    );
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("MD5 mismatch"));
+    let rejected = generate(&out, "perfect", &["--onlist", &wrong, "--onlist", &wrong]);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("duplicate --onlist"));
 }
