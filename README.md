@@ -283,3 +283,21 @@ Tests independently construct expected sequences on both strands, check physical
 primer shifts, shared-source reads, alternate primers, source provenance,
 undetectable chimeras, resource checksums, deterministic generation, FASTQ/truth
 agreement, manifest hashes, invalid profiles, and overwrite protection.
+
+## Optional construction controls
+
+Use `seqgen generate library.yaml --relations plan.json --config NAME --fault-at R2:107 --fraction 0.1 -o controls`
+with `seqmake relations` v0.2.0 JSON and the matching exported SeqSpec.
+Omit `--config` for a single configuration. Leave out `--fault-at` to
+generate a baseline with shared draws at observed repeated symbolic offsets.
+This mode uses the named projection and disallows length overrides.
+
+The target is a retained one-based cycle at a junction or in an equality.
+Two scenarios use the same selected tuples and substitutions. The
+`molecule` scenario edits the final strand before projection. The `read`
+scenario changes only the specified observation. The `relation_fault`
+field in truth records gives the plan digest, target, one-based check
+numbers and layer. Check `selected` for each tuple. In a region seen by
+only one read the two edits can be observationally identical.
+These are controlled sequence changes. They cannot establish which
+chemical mechanism produced an experimental discrepancy.

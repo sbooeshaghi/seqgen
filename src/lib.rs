@@ -2,6 +2,8 @@ mod design;
 pub mod model;
 mod onlist;
 pub mod profile;
+mod relation_plan;
+mod relations;
 pub mod simulate;
 
 use anyhow::{ensure, Context, Result};
@@ -42,6 +44,15 @@ pub enum Commands {
 pub struct GenerateArgs {
     /// Local seqspec YAML or JSON file.
     pub spec: PathBuf,
+    /// SeqMake relations JSON. Share repeated symbolic draws in the baseline.
+    #[arg(long)]
+    pub relations: Option<PathBuf>,
+    /// Configuration when the document includes several plans.
+    #[arg(long, requires = "relations")]
+    pub config: Option<String>,
+    /// Paired molecule and read substitutions at a relation cycle, e.g. R2:107.
+    #[arg(long, requires = "relations", value_name = "READ:CYCLE")]
+    pub fault_at: Option<String>,
     /// perfect, known-errors, or a YAML/JSON profile file.
     #[arg(long, default_value = "perfect")]
     pub profile: String,
@@ -243,8 +254,8 @@ pub fn generate(args: &GenerateArgs) -> Result<()> {
         "fraction must be in (0, 1]"
     );
     ensure!(
-        args.profile == "known-errors" || args.fraction == 0.1,
-        "--fraction is only used by known-errors; set fraction in each custom case"
+        args.profile == "known-errors" || args.fault_at.is_some() || args.fraction == 0.1,
+        "--fraction is only used by known-errors or --fault-at, set fraction in each custom case"
     );
     let source = fs::read(&args.spec)?;
     let options = LayoutOptions {
@@ -254,6 +265,7 @@ pub fn generate(args: &GenerateArgs) -> Result<()> {
         read_lengths: assignments(&args.read_length, "read-length")?,
     };
     let layout = Layout::load_with_options(&args.spec, args.flank_length, options)?;
+    let simulation = relations::Simulation::prepare(args, &layout)?;
     let mut profile_source = None;
     let (cases, skipped): (Vec<Case>, Vec<Skipped>) = match args.profile.as_str() {
         "perfect" => (vec![], vec![]),
@@ -281,7 +293,7 @@ pub fn generate(args: &GenerateArgs) -> Result<()> {
         .flatten()
         .map(|s| (&s.id, s.stop - s.start))
         .collect();
-    let inputs = json!({
+    let mut inputs = json!({
         "schema_version": 1, "seqgen_version": env!("CARGO_PKG_VERSION"),
         "spec": {"path": args.spec.canonicalize()?, "sha256": digest(&source)},
         "profile": args.profile, "profile_source": profile_source.as_ref().map(|(p,b)| json!({"path":p,"sha256":digest(b)})),
@@ -301,6 +313,14 @@ pub fn generate(args: &GenerateArgs) -> Result<()> {
         "reads": layout.reads,
         "scope": "Independent scenarios, one error per selected tuple. A known edit need not produce a detectable discrepancy. No biological cause is inferred."
     });
+    if let Some(sim) = &simulation {
+        inputs["relations"] = json!(sim);
+        if args.fault_at.is_some() {
+            inputs["fault_fraction"] = json!(args.fraction);
+            inputs["sampling"]=json!("The molecule and read scenarios select the same tuples. Other scenarios select independently.");
+        }
+        inputs["sequence_model"]=json!("Draw segments from SeqSpec and enforce observable repeated symbols from the checked plan.");
+    }
     fs::create_dir(&args.out)
         .with_context(|| format!("cannot create new output {}", args.out.display()))?;
     fs::write(args.out.join("input.seqspec.yaml"), &source)?;
@@ -317,7 +337,15 @@ pub fn generate(args: &GenerateArgs) -> Result<()> {
     }
     let designs = design::prepare(&layout, &args.out, &mut artifacts)?;
     let mut scenarios = Vec::new();
-    scenarios.push(write_scenario(args, &layout, &designs, "perfect", None, 0)?);
+    scenarios.push(write_scenario(
+        args,
+        &layout,
+        &designs,
+        "perfect",
+        None,
+        0,
+        simulation.as_ref(),
+    )?);
     for (i, case) in cases.iter().enumerate() {
         let name = format!("{:02}-{}", i + 1, case.error.kind());
         eprintln!("generating {name}");
@@ -328,7 +356,21 @@ pub fn generate(args: &GenerateArgs) -> Result<()> {
             &name,
             Some(case),
             i as u64 + 1,
+            simulation.as_ref(),
         )?);
+    }
+    if args.fault_at.is_some() {
+        for layer in ["molecule", "read"] {
+            scenarios.push(write_scenario(
+                args,
+                &layout,
+                &designs,
+                layer,
+                None,
+                cases.len() as u64 + 1,
+                simulation.as_ref(),
+            )?);
+        }
     }
     ensure!(
         digest(&fs::read(&args.spec)?) == digest(&source),
@@ -356,7 +398,7 @@ pub fn generate(args: &GenerateArgs) -> Result<()> {
     eprintln!(
         "complete: {} ({} error scenarios, {} skipped)",
         args.out.display(),
-        cases.len(),
+        scenarios.len() - 1,
         skipped.len()
     );
     Ok(())
@@ -369,7 +411,19 @@ fn write_scenario(
     name: &str,
     case: Option<&Case>,
     index: u64,
+    simulation: Option<&relations::Simulation>,
 ) -> Result<Scenario> {
+    let fault = simulation.filter(|_| matches!(name, "molecule" | "read"));
+    let operator = case
+        .map(|c| c.error.operator_id())
+        .or_else(|| fault.map(|_| "ERR:operator:sequence_substitution".to_owned()));
+    let draw = |stream: &str, ordinal: u64| -> Result<simulate::Molecules> {
+        let mut m = layout.realize(&mut rng(args.seed, stream, ordinal));
+        if let Some(sim) = simulation {
+            sim.bind(layout, &mut m)?;
+        }
+        Ok(m)
+    };
     let dir = args.out.join(name);
     fs::create_dir(&dir)?;
     let suffix = if args.gzip { ".gz" } else { "" };
@@ -390,13 +444,20 @@ fn write_scenario(
     let mut changed_reads: BTreeMap<_, u64> =
         layout.reads.iter().map(|r| (r.id.clone(), 0)).collect();
     for ordinal in 0..args.records {
-        let molecules = layout.realize(&mut rng(args.seed, "baseline", ordinal));
-        let selected = case.is_some_and(|c| {
-            rng(args.seed, &format!("selection:{index}"), ordinal).random::<f64>() < c.fraction
+        let molecules = draw("baseline", ordinal)?;
+        let fraction = case
+            .map(|c| c.fraction)
+            .or_else(|| fault.map(|_| args.fraction));
+        let selected = fraction.is_some_and(|f| {
+            rng(args.seed, &format!("selection:{index}"), ordinal).random::<f64>() < f
         });
-        let outcome = if selected {
-            selected_tuples += 1;
-            let donor = layout.realize(&mut rng(args.seed, "donor", ordinal));
+        selected_tuples += u64::from(selected);
+        let outcome = if !selected {
+            simulate::perfect(layout, &molecules)?
+        } else if let Some(sim) = fault {
+            sim.apply(layout, &molecules, name)?
+        } else {
+            let donor = draw("donor", ordinal)?;
             simulate::apply(
                 layout,
                 &molecules,
@@ -404,8 +465,6 @@ fn write_scenario(
                 case.unwrap(),
                 &mut rng(args.seed, &format!("edit:{index}"), ordinal),
             )?
-        } else {
-            simulate::perfect(layout, &molecules)?
         };
         changed_tuples += u64::from(outcome.reads.iter().any(|r| r.changed));
         for observation in &outcome.reads {
@@ -415,15 +474,16 @@ fn write_scenario(
             writer.write_all(&vec![args.quality + 33; observation.sequence.len()])?;
             writeln!(writer)?;
         }
-        serde_json::to_writer(
-            &mut truth,
-            &json!({
-                "tuple": ordinal, "recipient_id": format!("recipient:{ordinal}"),
-                "donor_id": outcome.donor_molecules.as_ref().map(|_| format!("donor:{ordinal}")),
-                "selected": selected, "operator_id": case.filter(|_| selected).map(|c| c.error.operator_id()),
-                "molecules": simulate::strings(&molecules), "outcome": outcome,
-            }),
-        )?;
+        let mut row = json!({
+            "tuple": ordinal, "recipient_id": format!("recipient:{ordinal}"),
+            "donor_id": outcome.donor_molecules.as_ref().map(|_| format!("donor:{ordinal}")),
+            "selected": selected, "operator_id": operator.as_ref().filter(|_|selected),
+            "molecules": simulate::strings(&molecules), "outcome": outcome,
+        });
+        if let Some(sim) = fault {
+            row["relation_fault"] = sim.truth(name);
+        }
+        serde_json::to_writer(&mut truth, &row)?;
         writeln!(truth)?;
     }
     truth.finish()?;
@@ -465,7 +525,7 @@ fn write_scenario(
     Ok(Scenario {
         name: name.into(),
         case: case.cloned(),
-        operator_id: case.map(|c| c.error.operator_id()),
+        operator_id: operator,
         tuples: args.records,
         selected_tuples,
         changed_tuples,

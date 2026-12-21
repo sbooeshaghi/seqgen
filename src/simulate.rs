@@ -64,7 +64,7 @@ pub fn perfect(layout: &Layout, molecules: &Molecules) -> Result<Outcome> {
     )
 }
 
-fn render(
+pub(crate) fn render(
     layout: &Layout,
     baseline: &Molecules,
     reads: &[ReadPlan],
