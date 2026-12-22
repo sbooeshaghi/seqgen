@@ -176,8 +176,9 @@ declared range, absent from a list, or beyond the molecule is an error.
 
 Random bases are independent and uniform over A/C/G/T. Onlist sampling is uniform
 over unique entries of the selected length. All entries must be within the
-declared range. Lists must contain one sequence per line without a header;
-plain text and gzip are supported.
+declared range. SeqSpec reads one A/C/G/T sequence per line or a CSV or TSV
+table with one unambiguous sequence column for the region. Plain text and gzip
+are supported.
 
 An explicit `--onlist REGION=PATH` takes precedence. Otherwise seqgen uses the
 local path relative to the spec. For a missing or remote resource, it looks
@@ -190,8 +191,8 @@ seqgen generate assay.yaml --profile perfect \
   --onlist BC1=/data/barcodes.txt.gz --out run01
 ```
 
-Declared nonempty MD5 checksums are enforced on the file bytes before
-decompression, including for local overrides.
+Declared nonempty MD5 checksums must match the uncompressed bytes or, for
+older gzip lists, the stored bytes. This also applies to local overrides.
 Each used resource is also recorded with SHA256. Lists are limited to 256 MiB
 compressed and decompressed; read lengths to 1 million bases; constructed
 molecule cores to 10 million bases.

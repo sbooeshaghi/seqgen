@@ -282,6 +282,44 @@ fn compatibility_loading_does_not_bypass_structural_checks() {
 }
 
 #[test]
+fn table_column_matches_seeded_plain_list_and_rejects_ambiguous_references() {
+    let tmp = tempfile::tempdir().unwrap();
+    let baseline = tmp.path().join("plain");
+    success(generate(&baseline, "perfect", &[]));
+    let mut spec = read_json(&fixture());
+    let input = tmp.path().join("assay.json");
+    let mut run = |table: &[u8], out: &Path| {
+        fs::write(tmp.path().join("table.tsv"), table).unwrap();
+        for region in spec["library_spec"][0]["regions"].as_array_mut().unwrap() {
+            if let Some(list) = region["onlist"].as_object_mut() {
+                list.insert("url".into(), "table.tsv".into());
+                list.insert("md5".into(), format!("{:x}", md5::compute(table)).into());
+            }
+        }
+        fs::write(&input, spec.to_string()).unwrap();
+        generate_from(&input, out, "perfect", &[])
+    };
+    let table = b"id\tbarcode\n1\ttgca\n2\tAAAA\n3\tCCGT\n4\tAAAA\n";
+    let out = tmp.path().join("table");
+    success(run(table, &out));
+    assert_eq!(
+        read_json(&out.join("inputs.json"))["onlists"][0]["sha256"],
+        seqgen::digest(table)
+    );
+    for file in ["read-001.fastq", "read-002.fastq"] {
+        assert_eq!(
+            fs::read(out.join("perfect").join(file)).unwrap(),
+            fs::read(baseline.join("perfect").join(file)).unwrap()
+        );
+    }
+    let invalid = tmp.path().join("ambiguous");
+    let result = run(b"ACGT\tAGCA\n", &invalid);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("multiple candidate sequence columns"));
+    assert!(!invalid.exists());
+}
+
+#[test]
 fn gzip_onlists_and_declared_checksums_are_checked() {
     use std::io::Write;
     let temp = tempfile::tempdir().unwrap();

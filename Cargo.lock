@@ -1692,13 +1692,14 @@ dependencies = [
 [[package]]
 name = "seqspec"
 version = "0.4.0"
-source = "git+https://github.com/pachterlab/seqspec?rev=73591e184f904ffd3e841df5fb23e0fadb493978#73591e184f904ffd3e841df5fb23e0fadb493978"
+source = "git+https://github.com/pachterlab/seqspec?rev=e4bcf94e121282daa3b1adda77486f4d38a912b9#e4bcf94e121282daa3b1adda77486f4d38a912b9"
 dependencies = [
  "anyhow",
  "clap",
  "flate2",
  "indexmap",
  "jsonschema",
+ "md5",
  "reqwest",
  "resvg 0.47.0",
  "serde",
