@@ -44,7 +44,7 @@ pub enum Commands {
 pub struct GenerateArgs {
     /// Local seqspec YAML or JSON file.
     pub spec: PathBuf,
-    /// SeqMake relations JSON. Share repeated symbolic draws in the baseline.
+    /// SeqMake relations JSON. Link repeated symbols before projecting reads.
     #[arg(long)]
     pub relations: Option<PathBuf>,
     /// Configuration when the document includes several plans.
@@ -319,7 +319,7 @@ pub fn generate(args: &GenerateArgs) -> Result<()> {
             inputs["fault_fraction"] = json!(args.fraction);
             inputs["sampling"]=json!("The molecule and read scenarios select the same tuples. Other scenarios select independently.");
         }
-        inputs["sequence_model"]=json!("Draw segments from SeqSpec and enforce observable repeated symbols from the checked plan.");
+        inputs["sequence_model"] = json!("Draw segments from SeqSpec and link declared repeated offsets before projecting reads.");
     }
     fs::create_dir(&args.out)
         .with_context(|| format!("cannot create new output {}", args.out.display()))?;

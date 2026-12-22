@@ -1,11 +1,16 @@
 //! Realize a repeated symbol once, then perturb a projected residue either
 //! on the final molecule or in a single read. Neither edit asserts a cause.
+mod symbols;
+
 use crate::model::{Layout, ReadPlan, Sequence};
 use crate::relation_plan::{self, Basis, Bound, Check};
 use crate::simulate::{self, Edit, Molecules, Outcome, SourceInterval};
 use anyhow::{ensure, Context, Result};
 use serde::Serialize;
 use std::collections::BTreeMap;
+
+// Modality, source base, copied base, complement.
+type Link = (String, usize, usize, bool);
 
 #[derive(Serialize)]
 pub(crate) struct Target {
@@ -20,7 +25,7 @@ pub(crate) struct Simulation {
     bound: Bound,
     pub target: Option<Target>,
     #[serde(skip)]
-    links: Vec<(String, usize, usize, bool)>,
+    links: Vec<Link>,
 }
 
 fn position(read: &ReadPlan, cycle: usize) -> Result<usize> {
@@ -93,6 +98,7 @@ impl Simulation {
                 }
             }
         }
+        let links = symbols::expand(layout, &bound.same_symbols, links)?;
         let target = if let Some(site) = &args.fault_at {
             let (id, index) = site
                 .rsplit_once(':')

@@ -289,8 +289,20 @@ agreement, manifest hashes, invalid profiles, and overwrite protection.
 Use `seqgen generate library.yaml --relations plan.json --config NAME --fault-at R2:107 --fraction 0.1 -o controls`
 with `seqmake relations` v0.2.0 JSON and the matching exported SeqSpec.
 Omit `--config` for a single configuration. Leave out `--fault-at` to
-generate a baseline with shared draws at observed repeated symbolic offsets.
-This mode uses the named projection and disallows length overrides.
+generate just the baseline. This mode uses the named projection and
+disallows length overrides.
+
+Seqgen applies the selected product's `same_symbol` relations to the molecule
+before projecting reads. For example, the two scSPRITE DPM barcodes share
+one draw even when R2 ends before the second copy. Cell and complex barcodes
+remain independent even if they use the same onlist.
+
+When a copy is outside the reads, v0.2 does not give its orientation.
+Seqgen requires complete onlists that agree in exactly one direction
+(direct or reverse complement). It stops rather than guessing when neither
+or both directions fit. Plan-only JSON without molecular relations still
+links only projected cycles. The selected molecular inputs are recorded
+in `inputs.json` separately from the read-plan digest.
 
 The target is a retained one-based cycle at a junction or in an equality.
 Two scenarios use the same selected tuples and substitutions. The

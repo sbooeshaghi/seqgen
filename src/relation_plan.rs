@@ -88,6 +88,10 @@ struct Relations {
     schema_version: String,
     trace_sha256: String,
     configurations: BTreeMap<String, Configuration>,
+    // v0.2 also permits plan-only inputs. Other configurations can use
+    // symbolic coordinates, so decode only the selected product's copies.
+    #[serde(default)]
+    relations: Vec<serde_json::Value>,
 }
 #[derive(Deserialize)]
 struct Configuration {
@@ -96,11 +100,43 @@ struct Configuration {
     plan: Plan,
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+pub(crate) struct SameSymbol {
+    pub left: Occurrence,
+    pub right: Occurrence,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub(crate) struct Occurrence {
+    pub material: Material,
+    pub observations: Vec<Observation>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub(crate) struct Material {
+    pub source: String,
+    pub strand_start: usize,
+    pub source_start: usize,
+    pub width: usize,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub(crate) struct Observation {
+    pub read: String,
+    pub cycles: [usize; 2],
+    pub offsets: [usize; 2],
+    pub reverse: bool,
+}
+
 #[derive(Debug, Serialize)]
 pub(crate) struct Bound {
     pub config: String,
     pub trace_sha256: String,
     pub plan: Plan,
+    // The plan digest covers the projected checks, not the molecular spans.
+    // Retain the latter in the hashed inputs.json as well.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub same_symbols: Vec<SameSymbol>,
 }
 
 pub(crate) fn load(path: &Path, config: Option<&str>, spec: &Assay) -> Result<Bound> {
@@ -173,9 +209,26 @@ pub(crate) fn load(path: &Path, config: Option<&str>, spec: &Assay) -> Result<Bo
             }
         }
     }
+    let mut same_symbols = Vec::new();
+    for relation in doc.relations {
+        if relation["kind"] != "same_symbol" || relation["scope"] != "within_product" {
+            continue;
+        }
+        let left = &relation["left"]["config"];
+        let right = &relation["right"]["config"];
+        if left != &name && right != &name {
+            continue;
+        }
+        ensure!(left == right, "same_symbol spans different configurations");
+        same_symbols.push(
+            serde_json::from_value(relation)
+                .context("same_symbol requires concrete source offsets and strand coordinates")?,
+        );
+    }
     Ok(Bound {
         config: name,
         trace_sha256: doc.trace_sha256,
         plan,
+        same_symbols,
     })
 }
